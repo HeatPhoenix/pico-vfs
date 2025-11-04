@@ -1041,7 +1041,8 @@ blockdevice_t *blockdevice_sd_create(spi_inst_t *spi_inst,
         // assert(cs == 1 || cs == 5 || cs == 17 || cs == 21);
     } else if (spi_inst == spi1) {
         assert(mosi == 11 || mosi == 15 || mosi == 27);
-        assert(miso == 8 || miso == 12 || mosi == 24 || mosi == 28);
+        // NOTE: typo fix: this must check MISO candidates, not MOSI
+        assert(miso == 8 || miso == 12 || miso == 24 || miso == 28);
         assert(sclk == 10 || sclk == 14 || sclk == 26);
         // assert(cs == 9 || cs == 13 || cs == 25 || cs == 29);
     } else {

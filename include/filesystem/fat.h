@@ -16,7 +16,7 @@ extern "C" {
 
 #include "filesystem/filesystem.h"
 
-#define FFS_DBG  1
+#define FFS_DBG  0
 
 
 /*! \brief Create FAT file system object

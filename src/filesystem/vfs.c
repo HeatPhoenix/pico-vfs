@@ -14,6 +14,8 @@
 
 typedef struct {
     const char *dir;
+    char dir_buf[PATH_MAX + 1];
+    size_t dir_len;
     void *filesystem;
     void *device;
 } mountpoint_t;
@@ -54,14 +56,29 @@ static int _error_remap(int err) {
     return -1;
 }
 
-static const char *remove_prefix(const char *str, const char *prefix) {
-    size_t len_prefix = strlen(prefix);
-    size_t len_str = strlen(str);
+static const char *remove_prefix_mp(const char *str, const char *prefix, size_t prefix_len) {
+    if (!str || !prefix) return str;
 
-    if (len_str < len_prefix || strncmp(str, prefix, len_prefix) != 0) {
+    // Normalize mountpoint prefix length: treat "/sd" and "/sd/" as equivalent.
+    while (prefix_len > 1 && prefix[prefix_len - 1] == '/') {
+        prefix_len--;
+    }
+
+    if (prefix_len == 0) return str;
+
+    if (strncmp(str, prefix, prefix_len) != 0) {
         return str;
     }
-    return str + len_prefix;
+
+    // Require a path boundary match (e.g. "/sd" should not match "/sdcard").
+    if (prefix_len > 1) {
+        char next = str[prefix_len];
+        if (!(next == '\0' || next == '/')) {
+            return str;
+        }
+    }
+
+    return str + prefix_len;
 }
 
 static mountpoint_t *find_mountpoint(const char *path) {
@@ -69,10 +86,36 @@ static mountpoint_t *find_mountpoint(const char *path) {
     size_t longest_length = 0;
 
     for (size_t i = 0; i < FS_MAX_MOUNTPOINT; i++) {
-        size_t prefix_length = strlen(mountpoints[i].dir);
-        if (prefix_length > longest_length && strncmp(path, mountpoints[i].dir, prefix_length) == 0) {
-            longest_match = &mountpoints[i];
-            longest_length = prefix_length;
+        if (mountpoints[i].filesystem == NULL || mountpoints[i].dir == NULL) {
+            continue;
+        }
+
+        const char *mp_dir = mountpoints[i].dir;
+        size_t prefix_length = mountpoints[i].dir_len;
+
+        if (prefix_length == 0) continue;
+
+        // Normalize mountpoint string length: "/sd" and "/sd/" should match both "/sd" and "/sd/...".
+        while (prefix_length > 1 && mp_dir[prefix_length - 1] == '/') {
+            prefix_length--;
+        }
+
+        // Root mountpoint matches everything.
+        if (prefix_length == 1 && mp_dir[0] == '/') {
+            if (prefix_length > longest_length) {
+                longest_match = &mountpoints[i];
+                longest_length = prefix_length;
+            }
+            continue;
+        }
+
+        if (prefix_length > longest_length && strncmp(path, mp_dir, prefix_length) == 0) {
+            // Require a path boundary match (avoid "/sd" matching "/sdcard").
+            char next = path[prefix_length];
+            if (next == '\0' || next == '/') {
+                longest_match = &mountpoints[i];
+                longest_length = prefix_length;
+            }
         }
     }
     return longest_match;
@@ -113,7 +156,21 @@ int fs_mount(const char *dir, filesystem_t *fs, blockdevice_t *device) {
         if (mountpoints[i].filesystem == NULL) {
             mountpoints[i].filesystem = fs;
             mountpoints[i].device = device;
-            mountpoints[i].dir = strdup(dir);
+
+            // Store mountpoint path inline to avoid heap allocation.
+            mountpoints[i].dir_buf[0] = '\0';
+            if (dir) {
+                strncpy(mountpoints[i].dir_buf, dir, PATH_MAX);
+                mountpoints[i].dir_buf[PATH_MAX] = '\0';
+            }
+            mountpoints[i].dir = mountpoints[i].dir_buf;
+
+            // Store a normalized mountpoint length so later lookups don't depend on strlen().
+            size_t dl = strlen(mountpoints[i].dir_buf);
+            while (dl > 1 && mountpoints[i].dir_buf[dl - 1] == '/') {
+                dl--;
+            }
+            mountpoints[i].dir_len = dl;
             recursive_mutex_exit(&_mutex);
             return _error_remap(0);
         }
@@ -140,7 +197,9 @@ int fs_unmount(const char *path) {
 
     mp->filesystem = NULL;
     mp->device = NULL;
-    free((char *)mp->dir);
+    mp->dir_len = 0;
+    mp->dir = NULL;
+    mp->dir_buf[0] = '\0';
 
     recursive_mutex_exit(&_mutex);
     return _error_remap(0);
@@ -183,6 +242,37 @@ int fs_info(const char *path, filesystem_t **fs, blockdevice_t **device) {
 
     mountpoint_t *mp = find_mountpoint(path);
     if (mp == NULL) {
+#ifdef FFS_DBG
+        // Debug mount table state without dereferencing mp->dir (it may be corrupted).
+        // This is intentionally pointer-only logging to avoid crashes.
+        printf("[vfs] fs_info: mountpoint not found for path='%s'\n", path ? path : "(null)");
+        for (size_t i = 0; i < FS_MAX_MOUNTPOINT; i++) {
+            printf("[vfs]   mp[%u]: dir=%p len=%u fs=%p dev=%p",
+                   (unsigned)i,
+                   (void *)mountpoints[i].dir,
+           (unsigned)mountpoints[i].dir_len,
+                   mountpoints[i].filesystem,
+                   mountpoints[i].device);
+
+            // Best-effort peek at the first bytes of the mountpoint string.
+            // Do not call strlen() here: if the string is corrupted/non-terminated, it may walk off.
+            if (mountpoints[i].dir) {
+                const volatile unsigned char *p = (const volatile unsigned char *)mountpoints[i].dir;
+                printf(" bytes=");
+                for (unsigned j = 0; j < 8; j++) {
+                    printf("%02x", (unsigned)p[j]);
+                }
+                printf(" ascii='");
+                for (unsigned j = 0; j < 8; j++) {
+                    unsigned char c = p[j];
+                    if (c >= 0x20 && c <= 0x7e) putchar((int)c);
+                    else putchar('.');
+                }
+                printf("'");
+            }
+            printf("\n");
+        }
+#endif
         recursive_mutex_exit(&_mutex);
         return _error_remap(-ENOENT);
     }
@@ -202,7 +292,7 @@ int _unlink(const char *path) {
         recursive_mutex_exit(&_mutex);
         return _error_remap(-ENOENT);
     }
-    const char *entity_path = remove_prefix(path, mp->dir);
+    const char *entity_path = remove_prefix_mp(path, mp->dir, mp->dir_len);
     filesystem_t *fs = mp->filesystem;
     int err = fs->remove(fs, entity_path);
     recursive_mutex_exit(&_mutex);
@@ -218,8 +308,8 @@ int rename(const char *old, const char *new) {
         recursive_mutex_exit(&_mutex);
         return _error_remap(-ENOENT);
     }
-    const char *old_entity_path = remove_prefix(old, mp->dir);
-    const char *new_entity_path = remove_prefix(new, mp->dir);
+    const char *old_entity_path = remove_prefix_mp(old, mp->dir, mp->dir_len);
+    const char *new_entity_path = remove_prefix_mp(new, mp->dir, mp->dir_len);
 
     filesystem_t *fs = mp->filesystem;
     int err = fs->rename(fs, old_entity_path, new_entity_path);
@@ -235,7 +325,7 @@ int mkdir(const char *path, mode_t mode) {
         recursive_mutex_exit(&_mutex);
         return _error_remap(-ENOENT);
     }
-    const char *entity_path = remove_prefix(path, mp->dir);
+    const char *entity_path = remove_prefix_mp(path, mp->dir, mp->dir_len);
     filesystem_t *fs = mp->filesystem;
     int err = fs->mkdir(fs, entity_path, mode);
     recursive_mutex_exit(&_mutex);
@@ -250,7 +340,7 @@ int rmdir(const char *path) {
         recursive_mutex_exit(&_mutex);
         return _error_remap(-ENOENT);
     }
-    const char *entity_path = remove_prefix(path, mp->dir);
+    const char *entity_path = remove_prefix_mp(path, mp->dir, mp->dir_len);
     filesystem_t *fs = mp->filesystem;
     int err = fs->rmdir(fs, entity_path);
     recursive_mutex_exit(&_mutex);
@@ -265,7 +355,7 @@ int _stat(const char *path, struct stat *st) {
         recursive_mutex_exit(&_mutex);
         return _error_remap(-ENOENT);
     }
-    const char *entity_path = remove_prefix(path, mp->dir);
+    const char *entity_path = remove_prefix_mp(path, mp->dir, mp->dir_len);
     filesystem_t *fs = mp->filesystem;
     int err = fs->stat(fs, entity_path, st);
     recursive_mutex_exit(&_mutex);
@@ -316,7 +406,7 @@ int _fstat(int fildes, struct stat *st) {
             recursive_mutex_exit(&_mutex);
             return _error_remap(-ENOENT);
         }
-        const char *entity_path = remove_prefix(path, mp->dir);
+        const char *entity_path = remove_prefix_mp(path, mp->dir, mp->dir_len);
         filesystem_t *fs = mp->filesystem;
 
         struct stat finfo = {0};
@@ -411,7 +501,7 @@ int _open(const char *path, int oflags, ...) {
         recursive_mutex_exit(&_mutex);
         return _error_remap(-ENOENT);
     }
-    const char *entity_path = remove_prefix(path, mp->dir);
+    const char *entity_path = remove_prefix_mp(path, mp->dir, mp->dir_len);
     // find file descriptor
     int fd = _assign_file_descriptor();
     if (fd == -1) {
@@ -616,7 +706,7 @@ DIR *opendir(const char *path) {
         recursive_mutex_exit(&_mutex);
         return NULL;
     }
-    const char *entity_path = remove_prefix(path, mp->dir);
+    const char *entity_path = remove_prefix_mp(path, mp->dir, mp->dir_len);
     // find dir descriptor
     int fd = _assign_dir_descriptor();
     if (fd == -1) {

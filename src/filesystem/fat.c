@@ -12,8 +12,17 @@
 #include <pico/mutex.h>
 #include "blockdevice/blockdevice.h"
 #include "filesystem/fat.h"
+#include "hardware/watchdog.h"
+#include "hardware/structs/watchdog.h"
 #include "ff.h"
 #include "diskio.h"
+
+// Optional application hook: allow the main firmware to count SD/FAT I/O as
+// forward progress (e.g. for a cross-core watchdog supervisor).
+// Weak so pico-vfs has no dependency on app modules.
+__attribute__((weak)) void pico_vfs_watchdog_kick(void) {
+    // default no-op
+}
 
 
 typedef struct {
@@ -113,10 +122,23 @@ DSTATUS disk_status(BYTE pdrv) {
 
 DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count) {
     DWORD ssize = disk_get_sector_size(pdrv);
-    bd_size_t addr = (bd_size_t)sector * ssize;
-    bd_size_t size = count * ssize;
-    int err = _ffs[(int)pdrv]->read(_ffs[(int)pdrv], (const void *)buff, addr, size);
-    return err ? RES_PARERR : RES_OK;
+    watchdog_hw->scratch[3] = 0xF101; // FAT disk_read entry
+    // Some SD cards/drivers are less reliable with multi-block reads (CMD18).
+    // Force single-sector reads so the SD blockdevice uses CMD17.
+    // This is slower but improves robustness for on-device SQLite workloads.
+    for (UINT i = 0; i < count; i++) {
+        bd_size_t addr = (bd_size_t)(sector + (LBA_t)i) * (bd_size_t)ssize;
+        uint8_t *dst = buff + ((size_t)i * (size_t)ssize);
+        watchdog_hw->scratch[3] = 0xF110; // FAT disk_read before bd->read
+        int err = _ffs[(int)pdrv]->read(_ffs[(int)pdrv], (const void *)dst, addr, (bd_size_t)ssize);
+        if (err) {
+            return RES_PARERR;
+        }
+        watchdog_update();
+        pico_vfs_watchdog_kick();
+    }
+    watchdog_hw->scratch[3] = 0xF1FF; // FAT disk_read exit
+    return RES_OK;
 }
 
 DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
@@ -487,9 +509,16 @@ static ssize_t file_read(filesystem_t *fs, fs_file_t *file, void *buffer, size_t
 
     UINT n;
 
+    // Breadcrumbs for watchdog diagnosis. These intentionally share scratch[3]
+    // with higher layers; the last value before reset indicates deepest progress.
+    watchdog_hw->scratch[3] = 0xF501; // FAT file_read before mutex
     mutex_enter_blocking(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF502; // FAT file_read after mutex
+    watchdog_hw->scratch[3] = 0xF510; // FAT file_read before f_read
     FRESULT res = f_read(&fat_file->file, buffer, size, &n);
+    watchdog_hw->scratch[3] = 0xF511; // FAT file_read after f_read
     mutex_exit(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF520; // FAT file_read after mutex exit
 
     if (res != FR_OK) {
         debug_if(FFS_DBG, "f_read() failed: %d\n", res);
@@ -518,14 +547,19 @@ static off_t file_seek(filesystem_t *fs, fs_file_t *file, off_t offset, int when
     filesystem_fat_context_t *context = fs->context;
     fat_file_t *fat_file = file->context;
 
+    watchdog_hw->scratch[3] = 0xF601; // FAT file_seek before mutex
     mutex_enter_blocking(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF602; // FAT file_seek after mutex
     if (whence == SEEK_END)
         offset += f_size(&fat_file->file);
     else if (whence == SEEK_CUR)
         offset += f_tell(&fat_file->file);
 
+    watchdog_hw->scratch[3] = 0xF610; // FAT file_seek before f_lseek
     FRESULT res = res = f_lseek(&fat_file->file, offset);
+    watchdog_hw->scratch[3] = 0xF611; // FAT file_seek after f_lseek
     mutex_exit(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF620; // FAT file_seek after mutex exit
 
     if (res != FR_OK) {
         debug_if(FFS_DBG, "lseek failed: %d\n", res);
@@ -539,9 +573,12 @@ static off_t file_tell(filesystem_t *fs, fs_file_t *file) {
     filesystem_fat_context_t *context = fs->context;
     fat_file_t *fat_file = file->context;
 
+    watchdog_hw->scratch[3] = 0xF801; // FAT file_tell before mutex
     mutex_enter_blocking(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF802; // FAT file_tell after mutex
     off_t res = f_tell(&fat_file->file);
     mutex_exit(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF820; // FAT file_tell after mutex exit
 
     return res;
 }
@@ -551,9 +588,12 @@ static off_t file_size(filesystem_t *fs, fs_file_t *file) {
     filesystem_fat_context_t *context = fs->context;
     fat_file_t *fat_file = file->context;
 
+    watchdog_hw->scratch[3] = 0xF701; // FAT file_size before mutex
     mutex_enter_blocking(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF702; // FAT file_size after mutex
     off_t res = f_size(&fat_file->file);
     mutex_exit(&context->_mutex);
+    watchdog_hw->scratch[3] = 0xF720; // FAT file_size after mutex exit
 
     return res;
 }

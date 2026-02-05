@@ -14,9 +14,20 @@
 #include <stdarg.h>
 #include <inttypes.h>
 #include <hardware/clocks.h>
+#include <hardware/watchdog.h>
+#include <hardware/structs/watchdog.h>
+#include <hardware/structs/spi.h>
+#include <hardware/structs/sio.h>
 #include <pico/mutex.h>
 #include <pico/stdlib.h>
 #include "blockdevice/sd.h"
+
+#ifndef SD_SPI_TRIPWIRE
+#define SD_SPI_TRIPWIRE 1
+#endif
+
+#define SD_CFG_MAGIC      (0x53444346u) /* 'SDCF' */
+#define SD_CFG_MAGIC_INV  (~SD_CFG_MAGIC)
 
 typedef struct {
     spi_inst_t *spi_inst;
@@ -32,7 +43,148 @@ typedef struct {
     size_t erase_size;
     uint64_t total_sectors;
     mutex_t _mutex;
+    uint32_t _magic;
+    uint32_t _magic_inv;
 } blockdevice_sd_config_t;
+
+static inline bool _sd_ptr_plausible(uintptr_t p) {
+    // SRAM on RP2350 starts at 0x2000_0000.
+    // SparkFun PSRAM pool is memory-mapped at 0x1100_0000 (see sfe_pico_alloc.c).
+    if ((p & 0x3u) != 0u) return false;
+    if ((p & 0xFF000000u) == 0x20000000u) return true;
+    if ((p & 0xFF000000u) == 0x11000000u) return true;
+    return false;
+}
+
+static inline bool _sd_sp_plausible(uintptr_t sp) {
+    // Stack should live in SRAM.
+    if ((sp & 0x3u) != 0u) return false;
+    if ((sp & 0xFF000000u) != 0x20000000u) return false;
+    return true;
+}
+
+static inline void _sd_device_tripwire(blockdevice_t *device, uint32_t tag, uintptr_t caller_ra, uintptr_t sp) {
+#if SD_SPI_TRIPWIRE
+    if (!device) return;
+    uint32_t core = sio_hw->cpuid & 1u;
+    uintptr_t dev_p = (uintptr_t)device;
+    if (!_sd_ptr_plausible(dev_p)) {
+        uint32_t w0 = 0, w1 = 0, w2 = 0;
+        if (_sd_sp_plausible(sp)) {
+            volatile const uint32_t *stk = (volatile const uint32_t *)sp;
+            w0 = stk[0];
+            w1 = stk[1];
+            w2 = stk[2];
+        }
+        uint32_t prev = watchdog_hw->scratch[0];
+        watchdog_hw->scratch[0] = 0x5D540000u | (prev & 0xFFFFu);
+        watchdog_hw->scratch[1] = (uint32_t)dev_p;
+        watchdog_hw->scratch[2] = (uint32_t)caller_ra;
+        watchdog_hw->scratch[3] = (tag & 0xFFFFu) | (core << 16);
+        // NOTE: Pico SDK's watchdog_reboot() may overwrite scratch[4].
+        // Preserve SP in scratch[7] so we can recover it post-reboot.
+        watchdog_hw->scratch[4] = w2;
+        watchdog_hw->scratch[5] = w0;
+        watchdog_hw->scratch[6] = w1;
+        watchdog_hw->scratch[7] = (uint32_t)sp;
+        watchdog_reboot(0, 0, 0);
+        while (1) tight_loop_contents();
+    }
+
+    uintptr_t cfg_p = (uintptr_t)device->config;
+    if (!_sd_ptr_plausible(cfg_p)) {
+        uint32_t w0 = 0, w1 = 0;
+        if (_sd_sp_plausible(sp)) {
+            volatile const uint32_t *stk = (volatile const uint32_t *)sp;
+            w0 = stk[0];
+            w1 = stk[1];
+        }
+        uint32_t prev = watchdog_hw->scratch[0];
+        watchdog_hw->scratch[0] = 0x5D550000u | (prev & 0xFFFFu);
+        watchdog_hw->scratch[1] = (uint32_t)dev_p;
+        watchdog_hw->scratch[2] = (uint32_t)cfg_p;
+        watchdog_hw->scratch[3] = (tag & 0xFFFFu) | (core << 16);
+        watchdog_hw->scratch[4] = (uint32_t)(uintptr_t)device->read;
+        watchdog_hw->scratch[5] = (uint32_t)caller_ra;
+        watchdog_hw->scratch[6] = w0;
+        watchdog_hw->scratch[7] = w1;
+        watchdog_reboot(0, 0, 0);
+        while (1) tight_loop_contents();
+    }
+
+    blockdevice_sd_config_t *config = (blockdevice_sd_config_t *)device->config;
+    if (config->_magic != SD_CFG_MAGIC || config->_magic_inv != SD_CFG_MAGIC_INV) {
+        uint32_t w0 = 0, w1 = 0;
+        if (_sd_sp_plausible(sp)) {
+            volatile const uint32_t *stk = (volatile const uint32_t *)sp;
+            w0 = stk[0];
+            w1 = stk[1];
+        }
+        uint32_t prev = watchdog_hw->scratch[0];
+        watchdog_hw->scratch[0] = 0x5D560000u | (prev & 0xFFFFu);
+        watchdog_hw->scratch[1] = (uint32_t)dev_p;
+        watchdog_hw->scratch[2] = (uint32_t)cfg_p;
+        watchdog_hw->scratch[3] = (tag & 0xFFFFu) | (core << 16);
+        watchdog_hw->scratch[4] = config->_magic;
+        watchdog_hw->scratch[5] = (uint32_t)caller_ra;
+        watchdog_hw->scratch[6] = w0;
+        watchdog_hw->scratch[7] = w1;
+        watchdog_reboot(0, 0, 0);
+        while (1) tight_loop_contents();
+    }
+#else
+    (void)device;
+    (void)tag;
+#endif
+}
+
+static inline void _sd_spi_tripwire(blockdevice_sd_config_t *config, uint32_t tag) {
+#if SD_SPI_TRIPWIRE
+    if (!config) return;
+
+    // Validate the config pointer itself *before* any dereference.
+    // If this is corrupted, attempting to read config->spi_inst would itself BusFault.
+    uintptr_t cfg_p = (uintptr_t)config;
+    if (!_sd_ptr_plausible(cfg_p)) {
+        uint32_t prev = watchdog_hw->scratch[0];
+        watchdog_hw->scratch[0] = 0x5D520000u | (prev & 0xFFFFu);
+        watchdog_hw->scratch[1] = (uint32_t)cfg_p;
+        watchdog_hw->scratch[2] = (uint32_t)(uintptr_t)__builtin_return_address(0);
+        watchdog_hw->scratch[3] = tag;
+        watchdog_reboot(0, 0, 0);
+        while (1) tight_loop_contents();
+    }
+
+    if (config->_magic != SD_CFG_MAGIC || config->_magic_inv != SD_CFG_MAGIC_INV) {
+        uint32_t prev = watchdog_hw->scratch[0];
+        watchdog_hw->scratch[0] = 0x5D530000u | (prev & 0xFFFFu);
+        watchdog_hw->scratch[1] = (uint32_t)cfg_p;
+        watchdog_hw->scratch[2] = config->_magic;
+        watchdog_hw->scratch[3] = tag;
+        watchdog_hw->scratch[4] = (uint32_t)(uintptr_t)__builtin_return_address(0);
+        watchdog_reboot(0, 0, 0);
+        while (1) tight_loop_contents();
+    }
+
+    uintptr_t spi_p = (uintptr_t)config->spi_inst;
+    // In the Pico SDK, spi0/spi1 are defined as (spi_inst_t*)spi0_hw/(spi_inst_t*)spi1_hw.
+    // So a corrupted spi_inst pointer will quickly turn into a BusFault at a bogus address.
+    if (spi_p != (uintptr_t)spi0_hw && spi_p != (uintptr_t)spi1_hw) {
+        uint32_t prev = watchdog_hw->scratch[0];
+        watchdog_hw->scratch[0] = 0x5D510000u | (prev & 0xFFFFu);
+        watchdog_hw->scratch[1] = (uint32_t)spi_p;
+        watchdog_hw->scratch[2] = (uint32_t)(uintptr_t)spi0_hw;
+        watchdog_hw->scratch[3] = tag;
+        watchdog_hw->scratch[4] = (uint32_t)cfg_p;
+        watchdog_hw->scratch[5] = (uint32_t)(uintptr_t)__builtin_return_address(0);
+        watchdog_reboot(0, 0, 0);
+        while (1) tight_loop_contents();
+    }
+#else
+    (void)config;
+    (void)tag;
+#endif
+}
 
 #ifndef CONF_SD_CMD_TIMEOUT
 #define CONF_SD_CMD_TIMEOUT                 5000   /*!< Timeout in ms for response */
@@ -236,6 +388,7 @@ static uint16_t _crc16(const void *buffer, size_t length) {
 
 static uint8_t _spi_write(void *_config, uint8_t data) {
     blockdevice_sd_config_t *config = _config;
+    _sd_spi_tripwire(config, 0xD001);
     uint8_t *buffer = (uint8_t *)&data;
     spi_write_read_blocking(config->spi_inst, buffer, buffer, 1);
     return (uint8_t)*buffer;
@@ -243,6 +396,7 @@ static uint8_t _spi_write(void *_config, uint8_t data) {
 
 static void _spi_wait(void *_config, size_t count) {
     blockdevice_sd_config_t *config = _config;
+    _sd_spi_tripwire(config, 0xD002);
     for (size_t i = 0; i < count; i++) {
         spi_write_read_blocking(config->spi_inst, &SPI_FILL_CHAR, NULL, sizeof(SPI_FILL_CHAR));
     }
@@ -250,6 +404,8 @@ static void _spi_wait(void *_config, size_t count) {
 
 static void _spi_init(void *_config) {
     blockdevice_sd_config_t *config = _config;
+
+    _sd_spi_tripwire(config, 0xD003);
 
     gpio_set_function(config->mosi, GPIO_FUNC_SPI);
     gpio_set_function(config->miso, GPIO_FUNC_SPI);
@@ -270,12 +426,14 @@ static void _spi_init(void *_config) {
 
 static void _preclock_then_select(void *_config) {
     blockdevice_sd_config_t *config = _config;
+    _sd_spi_tripwire(config, 0xD004);
     spi_write_read_blocking(config->spi_inst, &SPI_FILL_CHAR, NULL, sizeof(SPI_FILL_CHAR));
     gpio_put(config->cs, 0);
 }
 
 static void _postclock_then_deselect(void *_config) {
     blockdevice_sd_config_t *config = _config;
+    _sd_spi_tripwire(config, 0xD005);
     spi_write_read_blocking(config->spi_inst, &SPI_FILL_CHAR, NULL, sizeof(SPI_FILL_CHAR));
     gpio_put(config->cs, 1);
 }
@@ -291,9 +449,11 @@ static inline void debug_if(int condition, const char *format, ...) {
 
 static bool _wait_token(void *_config, uint8_t token) {
     blockdevice_sd_config_t *config = _config;
+    _sd_spi_tripwire(config, 0xD006);
 
     uint32_t t = to_ms_since_boot(get_absolute_time());
     do {
+        watchdog_update();
         if (token == _spi_write(config, SPI_FILL_CHAR)) {
             return true;
         }
@@ -304,9 +464,11 @@ static bool _wait_token(void *_config, uint8_t token) {
 
 static bool _wait_ready(void *_config, uint64_t timeout) {
     blockdevice_sd_config_t *config = _config;
+    _sd_spi_tripwire(config, 0xD007);
     uint8_t response;
     uint32_t t = to_ms_since_boot(get_absolute_time());
     do {
+        watchdog_update();
         spi_write_read_blocking(config->spi_inst, &SPI_FILL_CHAR, &response, sizeof(SPI_FILL_CHAR));
         if (response == 0xFF) {
             return true;
@@ -804,6 +966,11 @@ static int _read(void *_config, uint8_t *buffer, uint32_t length) {
 }
 
 static int read(blockdevice_t *device, const void *_buffer, bd_size_t addr, bd_size_t size) {
+    uintptr_t lr_val;
+    uintptr_t sp_val;
+    __asm volatile("mov %0, lr" : "=r"(lr_val));
+    __asm volatile("mov %0, sp" : "=r"(sp_val));
+    _sd_device_tripwire(device, 0xE101, lr_val, sp_val);
     blockdevice_sd_config_t *config = device->config;
     mutex_enter_blocking(&config->_mutex);
 
@@ -1084,6 +1251,8 @@ blockdevice_t *blockdevice_sd_create(spi_inst_t *spi_inst,
     config->enable_crc = enable_crc;
     config->card_type = SDCARD_NONE;
     config->block_size = 512;
+    config->_magic = SD_CFG_MAGIC;
+    config->_magic_inv = SD_CFG_MAGIC_INV;
     mutex_init(&config->_mutex);
     device->config = config;
 

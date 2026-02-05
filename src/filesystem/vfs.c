@@ -11,11 +11,22 @@
 #include <pico/mutex.h>
 #include "filesystem/vfs.h"
 
+// Feature flag: use static mount directory strings instead of heap-allocated strdup
+#if !defined(PICO_VFS_MOUNT_STRINGS_STATIC)
+#define PICO_VFS_MOUNT_STRINGS_STATIC  1
+#endif
+
+#if !defined(PICO_VFS_MOUNTPOINT_DIR_MAX)
+#define PICO_VFS_MOUNTPOINT_DIR_MAX    PATH_MAX
+#endif
 
 typedef struct {
     const char *dir;
     void *filesystem;
     void *device;
+#if PICO_VFS_MOUNT_STRINGS_STATIC
+    char dir_buf[PICO_VFS_MOUNTPOINT_DIR_MAX + 1];  // Static storage for mount directory string
+#endif
 } mountpoint_t;
 
 typedef struct {
@@ -64,16 +75,61 @@ static const char *remove_prefix(const char *str, const char *prefix) {
     return str + len_prefix;
 }
 
+#if PICO_VFS_MOUNT_STRINGS_STATIC
+// Canonicalize a mount directory string: removes trailing '/' except for root '/'
+// Returns 0 on success, -1 on error (NULL input, empty string, or truncation)
+static int canonicalize_mount_dir(const char *in, char *out, size_t out_sz) {
+    if (!in || !out || out_sz < 2) {
+        return -1;
+    }
+    size_t in_len = strlen(in);
+    if (in_len == 0) {
+        return -1;
+    }
+    // Truncation check: need room for the string plus null terminator
+    if (in_len >= out_sz) {
+        return -1;
+    }
+    // Copy the input
+    strcpy(out, in);
+    
+    // Remove trailing '/' except if it's the root "/"
+    size_t len = strlen(out);
+    if (len > 1 && out[len - 1] == '/') {
+        out[len - 1] = '\0';
+    }
+    return 0;
+}
+#endif
+
 static mountpoint_t *find_mountpoint(const char *path) {
+    if (path == NULL) {
+        return NULL;
+    }
     mountpoint_t *longest_match = NULL;
     size_t longest_length = 0;
 
     for (size_t i = 0; i < FS_MAX_MOUNTPOINT; i++) {
-        size_t prefix_length = strlen(mountpoints[i].dir);
-        if (prefix_length > longest_length && strncmp(path, mountpoints[i].dir, prefix_length) == 0) {
-            longest_match = &mountpoints[i];
-            longest_length = prefix_length;
+        if (mountpoints[i].filesystem == NULL || mountpoints[i].dir == NULL) {
+            continue;
         }
+
+        const char *dir = mountpoints[i].dir;
+        size_t prefix_length = strlen(dir);
+        if (prefix_length <= longest_length) {
+            continue;
+        }
+        if (strncmp(path, dir, prefix_length) != 0) {
+            continue;
+        }
+        // Require a proper mount boundary: "/sd" matches "/sd" and "/sd/..." but not "/sdcard".
+        char next = path[prefix_length];
+        if (next != '\0' && next != '/') {
+            continue;
+        }
+
+        longest_match = &mountpoints[i];
+        longest_length = prefix_length;
     }
     return longest_match;
 }
@@ -113,7 +169,25 @@ int fs_mount(const char *dir, filesystem_t *fs, blockdevice_t *device) {
         if (mountpoints[i].filesystem == NULL) {
             mountpoints[i].filesystem = fs;
             mountpoints[i].device = device;
+#if PICO_VFS_MOUNT_STRINGS_STATIC
+            // Canonicalize and store in static per-mount buffer
+            if (canonicalize_mount_dir(dir, mountpoints[i].dir_buf, sizeof(mountpoints[i].dir_buf)) != 0) {
+                mountpoints[i].filesystem = NULL;
+                mountpoints[i].device = NULL;
+                mountpoints[i].dir = NULL;
+                recursive_mutex_exit(&_mutex);
+                return _error_remap(-ENOMEM);
+            }
+            mountpoints[i].dir = mountpoints[i].dir_buf;
+#else
             mountpoints[i].dir = strdup(dir);
+            if (mountpoints[i].dir == NULL) {
+                mountpoints[i].filesystem = NULL;
+                mountpoints[i].device = NULL;
+                recursive_mutex_exit(&_mutex);
+                return _error_remap(-ENOMEM);
+            }
+#endif
             recursive_mutex_exit(&_mutex);
             return _error_remap(0);
         }
@@ -140,7 +214,15 @@ int fs_unmount(const char *path) {
 
     mp->filesystem = NULL;
     mp->device = NULL;
+#if PICO_VFS_MOUNT_STRINGS_STATIC
+    // Clear the static mount directory buffer
+    if (mp->dir != NULL && mp->dir == mp->dir_buf) {
+        mp->dir_buf[0] = '\0';
+    }
+#else
     free((char *)mp->dir);
+#endif
+    mp->dir = NULL;
 
     recursive_mutex_exit(&_mutex);
     return _error_remap(0);
@@ -353,12 +435,14 @@ static int _assign_file_descriptor() {
     if (fd == -1) {
         // Extend the management array
         size_t last_max = max_file_descriptor;
-        max_file_descriptor *= 2;
-        file_descriptor = realloc(file_descriptor, sizeof(file_descriptor_t) * max_file_descriptor);
-        if (file_descriptor == NULL) {
+        size_t new_max = max_file_descriptor * 2;
+        file_descriptor_t *new_table = realloc(file_descriptor, sizeof(file_descriptor_t) * new_max);
+        if (new_table == NULL) {
             printf("_open: Out of memory\n");
             return -1;
         }
+        file_descriptor = new_table;
+        max_file_descriptor = new_max;
         for (size_t i = last_max; i < max_file_descriptor; i++) {
             file_descriptor[i].filesystem = NULL;
             file_descriptor[i].file = NULL;
@@ -387,12 +471,14 @@ static int _assign_dir_descriptor(void) {
     if (fd == -1) {
         // Extend the management array
         size_t last_max = max_dir_descriptor;
-        max_dir_descriptor *= 2;
-        dir_descriptor = realloc(dir_descriptor, sizeof(dir_descriptor_t) * max_dir_descriptor);
-        if (dir_descriptor == NULL) {
+        size_t new_max = max_dir_descriptor * 2;
+        dir_descriptor_t *new_table = realloc(dir_descriptor, sizeof(dir_descriptor_t) * new_max);
+        if (new_table == NULL) {
             printf("_opendir: Out of memory\n");
             return -1;
         }
+        dir_descriptor = new_table;
+        max_dir_descriptor = new_max;
         for (size_t i = last_max; i < max_dir_descriptor; i++) {
             dir_descriptor[i].filesystem = NULL;
             dir_descriptor[i].dir = NULL;
@@ -434,7 +520,8 @@ int _open(const char *path, int oflags, ...) {
         return _error_remap(err);
     }
     file_descriptor[FILENO_INDEX(fd)].filesystem = fs;
-    strncpy(file_descriptor[FILENO_INDEX(fd)].path, path, PATH_MAX);
+    // Ensure stored path is always NUL-terminated.
+    snprintf(file_descriptor[FILENO_INDEX(fd)].path, sizeof(file_descriptor[FILENO_INDEX(fd)].path), "%s", path);
 
     recursive_mutex_exit(&_mutex);
 

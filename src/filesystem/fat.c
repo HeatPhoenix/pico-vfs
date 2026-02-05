@@ -5,11 +5,15 @@
  */
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <pico/mutex.h>
+#include <pico/stdlib.h>
+#include <hardware/watchdog.h>
+#include <hardware/structs/watchdog.h>
 #include "blockdevice/blockdevice.h"
 #include "filesystem/fat.h"
 #include "ff.h"
@@ -29,6 +33,90 @@ typedef struct {
 
 static const char FILESYSTEM_NAME[] = "FAT";
 static blockdevice_t *_ffs[FF_VOLUMES] = {0};
+
+#ifndef FAT_FFS_TRIPWIRE
+#define FAT_FFS_TRIPWIRE 1
+#endif
+
+#define FAT_FFS_MAGIC (0x4646534Du) /* 'FFSM' */
+static uint32_t _ffs_magic[FF_VOLUMES] = {0};
+static uint32_t _ffs_magic_inv[FF_VOLUMES] = {0};
+
+static inline bool _fat_ptr_plausible(uintptr_t p) {
+    if ((p & 0x3u) != 0u) return false;
+    if ((p & 0xFF000000u) == 0x20000000u) return true; /* SRAM */
+    if ((p & 0xFF000000u) == 0x11000000u) return true; /* PSRAM pool */
+    return false;
+}
+
+static inline void _fat_ffs_tripwire(uint32_t sig_base,
+                                     BYTE pdrv,
+                                     uintptr_t caller_ra,
+                                     uint32_t tag,
+                                     uintptr_t ffs_p,
+                                     uint32_t extra0,
+                                     uint32_t extra1) {
+#if FAT_FFS_TRIPWIRE
+    uint32_t prev = watchdog_hw->scratch[0];
+    watchdog_hw->scratch[0] = sig_base | (prev & 0xFFFFu);
+    watchdog_hw->scratch[1] = (uint32_t)pdrv;
+    watchdog_hw->scratch[2] = (uint32_t)caller_ra;
+    watchdog_hw->scratch[3] = tag;
+    watchdog_hw->scratch[4] = (uint32_t)ffs_p;
+    watchdog_hw->scratch[5] = extra0;
+    watchdog_hw->scratch[6] = extra1;
+    watchdog_hw->scratch[7] = (uint32_t)(uintptr_t)&_ffs[0];
+    watchdog_reboot(0, 0, 0);
+    while (1) tight_loop_contents();
+#else
+    (void)sig_base;
+    (void)pdrv;
+    (void)caller_ra;
+    (void)tag;
+    (void)ffs_p;
+    (void)extra0;
+    (void)extra1;
+#endif
+}
+
+static inline blockdevice_t *_ffs_get(BYTE pdrv, uint32_t tag, uintptr_t caller_ra, bool require) {
+#if FAT_FFS_TRIPWIRE
+    if (pdrv >= FF_VOLUMES) {
+        _fat_ffs_tripwire(0x5F510000u, pdrv, caller_ra, tag, 0, FF_VOLUMES, 0);
+    }
+
+    blockdevice_t *dev = _ffs[(int)pdrv];
+    if (dev == NULL) {
+        if (require) {
+            _fat_ffs_tripwire(0x5F520000u, pdrv, caller_ra, tag, 0, _ffs_magic[pdrv], _ffs_magic_inv[pdrv]);
+        }
+        return NULL;
+    }
+
+    if (_ffs_magic[pdrv] != FAT_FFS_MAGIC || _ffs_magic_inv[pdrv] != ~FAT_FFS_MAGIC) {
+        _fat_ffs_tripwire(0x5F540000u, pdrv, caller_ra, tag, (uintptr_t)dev, _ffs_magic[pdrv], _ffs_magic_inv[pdrv]);
+    }
+
+    uintptr_t dev_p = (uintptr_t)dev;
+    if (!_fat_ptr_plausible(dev_p)) {
+        _fat_ffs_tripwire(0x5F530000u, pdrv, caller_ra, tag, dev_p, _ffs_magic[pdrv], _ffs_magic_inv[pdrv]);
+    }
+
+    if (dev->read == NULL || dev->size == NULL || dev->init == NULL) {
+        _fat_ffs_tripwire(0x5F550000u, pdrv, caller_ra, tag, dev_p,
+                          (uint32_t)(uintptr_t)dev->read,
+                          (uint32_t)(uintptr_t)dev->size);
+    }
+
+    return dev;
+#else
+    (void)pdrv;
+    (void)tag;
+    (void)caller_ra;
+    (void)require;
+    return _ffs[(int)pdrv];
+#endif
+}
 
 static int fat_error_remap(FRESULT res) {
     switch (res) {
@@ -87,12 +175,16 @@ static inline void debug_if(int condition, const char *format, ...) {
 }
 
 DSTATUS disk_initialize(BYTE pdrv) {
-    debug_if(FFS_DBG, "disk_initialize on pdrv [%d]\n", pdrv);
-    return (DSTATUS)_ffs[pdrv]->init(_ffs[pdrv]);
+    debug_if(FFS_DBG_DISKIO, "disk_initialize on pdrv [%d]\n", pdrv);
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    blockdevice_t *dev = _ffs_get(pdrv, 0xF104, ra, true);
+    return (DSTATUS)dev->init(dev);
 }
 
 static WORD disk_get_sector_size(BYTE pdrv) {
-    size_t sector_size = _ffs[(int)pdrv]->erase_size;
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    blockdevice_t *dev = _ffs_get(pdrv, 0xF105, ra, true);
+    size_t sector_size = dev->erase_size;
 
     WORD ssize = sector_size;
     if (ssize < 512) {
@@ -102,35 +194,41 @@ static WORD disk_get_sector_size(BYTE pdrv) {
 }
 
 static DWORD disk_get_sector_count(BYTE pdrv) {
-    DWORD scount = (_ffs[(int)pdrv]->size(_ffs[(int)pdrv])) / disk_get_sector_size(pdrv);
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    blockdevice_t *dev = _ffs_get(pdrv, 0xF106, ra, true);
+    DWORD scount = (dev->size(dev)) / disk_get_sector_size(pdrv);
     return scount;
 }
 
 DSTATUS disk_status(BYTE pdrv) {
-    debug_if(FFS_DBG, "disk_status on pdrv [%d]\n", pdrv);
+    debug_if(FFS_DBG_DISKIO, "disk_status on pdrv [%d]\n", pdrv);
     return RES_OK;
 }
 
 DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count) {
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    blockdevice_t *dev = _ffs_get(pdrv, 0xF101, ra, true);
     DWORD ssize = disk_get_sector_size(pdrv);
     bd_size_t addr = (bd_size_t)sector * ssize;
     bd_size_t size = count * ssize;
-    int err = _ffs[(int)pdrv]->read(_ffs[(int)pdrv], (const void *)buff, addr, size);
+    int err = dev->read(dev, (const void *)buff, addr, size);
     return err ? RES_PARERR : RES_OK;
 }
 
 DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
-    debug_if(FFS_DBG, "disk_write [%d]\n", pdrv);
+    debug_if(FFS_DBG_DISKIO, "disk_write [%d]\n", pdrv);
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    blockdevice_t *dev = _ffs_get(pdrv, 0xF102, ra, true);
     DWORD ssize = disk_get_sector_size(pdrv);
     bd_size_t addr = (bd_size_t)sector * ssize;
     bd_size_t size = count * ssize;
 
-    int err = _ffs[pdrv]->erase(_ffs[pdrv], addr, size);
+    int err = dev->erase(dev, addr, size);
     if (err) {
         return RES_PARERR;
     }
 
-    err = _ffs[pdrv]->program(_ffs[pdrv], buff, addr, size);
+    err = dev->program(dev, buff, addr, size);
     if (err) {
         return RES_PARERR;
     }
@@ -139,23 +237,25 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
 }
 
 DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff) {
-    debug_if(FFS_DBG, "disk_ioctl(%d)\n", cmd);
+    debug_if(FFS_DBG_DISKIO, "disk_ioctl(%d)\n", cmd);
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    blockdevice_t *dev = _ffs_get(pdrv, 0xF103, ra, false);
     switch (cmd) {
     case CTRL_SYNC:
-        if (_ffs[pdrv] == NULL) {
+        if (dev == NULL) {
             return RES_NOTRDY;
         } else {
             return RES_OK;
         }
     case GET_SECTOR_COUNT:
-        if (_ffs[pdrv] == NULL) {
+        if (dev == NULL) {
             return RES_NOTRDY;
         } else {
             *((DWORD *)buff) = disk_get_sector_count(pdrv);
             return RES_OK;
         }
     case GET_SECTOR_SIZE:
-        if (_ffs[pdrv] == NULL) {
+        if (dev == NULL) {
             return RES_NOTRDY;
         } else {
             *((WORD *)buff) = disk_get_sector_size(pdrv);
@@ -165,14 +265,14 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff) {
         *((DWORD *)buff) = 1; // default when not known
         return RES_OK;
     case CTRL_TRIM:
-        if (_ffs[pdrv] == NULL) {
+        if (dev == NULL) {
             return RES_NOTRDY;
         } else {
             DWORD *sectors = (DWORD *)buff;
             DWORD ssize = disk_get_sector_size(pdrv);
             bd_size_t addr = (bd_size_t)sectors[0] * ssize;
             bd_size_t size = (bd_size_t)(sectors[1] - sectors[0] + 1) * ssize;
-            int err = _ffs[pdrv]->trim(_ffs[pdrv], addr, size);
+            int err = dev->trim(dev, addr, size);
             return err ? RES_PARERR : RES_OK;
         }
     }
@@ -201,6 +301,8 @@ static int mount(filesystem_t *fs, blockdevice_t *device, bool pending) {
         if (_ffs[i] == NULL) {
             context->id = i;
             _ffs[i] = device;
+            _ffs_magic[i] = FAT_FFS_MAGIC;
+            _ffs_magic_inv[i] = ~FAT_FFS_MAGIC;
             _fsid[0] = '0' + i;
             _fsid[1] = ':';
             _fsid[2] = '\0';
@@ -222,6 +324,8 @@ static int unmount(filesystem_t *fs) {
 
     FRESULT res = f_mount(NULL, _fsid, 0);
     _ffs[context->id] = NULL;
+    _ffs_magic[context->id] = 0;
+    _ffs_magic_inv[context->id] = 0;
 
     mutex_exit(&context->_mutex);
     return fat_error_remap(res);
@@ -306,14 +410,17 @@ static int format(filesystem_t *fs, blockdevice_t *device) {
 }
 
 static const char *fat_path_prefix(char *dist, int id, const char *path) {
+    if (dist == NULL || path == NULL) {
+        return "";
+    }
     if (id == 0) {
-        strcpy(dist, path);
+        // dist is generally a PATH_MAX-sized buffer in callers.
+        snprintf(dist, PATH_MAX, "%s", path);
         return (const char *)dist;
     }
 
-    dist[0] = '0' + id;
-    dist[1] = ':';
-    strcpy(dist + strlen("0:"), path);
+    // dist is generally a PATH_MAX-sized buffer in callers.
+    snprintf(dist, PATH_MAX, "%d:%s", id, path);
     return (const char *)dist;
 }
 

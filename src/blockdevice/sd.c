@@ -29,6 +29,10 @@
 #define SD_CFG_MAGIC      (0x53444346u) /* 'SDCF' */
 #define SD_CFG_MAGIC_INV  (~SD_CFG_MAGIC)
 
+// Optional app hook (defined by the firmware) to treat deep SD I/O as forward
+// progress for higher-level watchdog supervision.
+extern void pico_vfs_watchdog_kick(void);
+
 typedef struct {
     spi_inst_t *spi_inst;
     uint8_t mosi; // PICO_DEFAULT_SPI_TX_PIN  pin 19
@@ -454,6 +458,7 @@ static bool _wait_token(void *_config, uint8_t token) {
     uint32_t t = to_ms_since_boot(get_absolute_time());
     do {
         watchdog_update();
+        pico_vfs_watchdog_kick();
         if (token == _spi_write(config, SPI_FILL_CHAR)) {
             return true;
         }
@@ -469,6 +474,7 @@ static bool _wait_ready(void *_config, uint64_t timeout) {
     uint32_t t = to_ms_since_boot(get_absolute_time());
     do {
         watchdog_update();
+        pico_vfs_watchdog_kick();
         spi_write_read_blocking(config->spi_inst, &SPI_FILL_CHAR, &response, sizeof(SPI_FILL_CHAR));
         if (response == 0xFF) {
             return true;
@@ -940,14 +946,20 @@ static int _read(void *_config, uint8_t *buffer, uint32_t length) {
 
     uint16_t crc;
 
+    watchdog_hw->scratch[3] = 0x5D30; // SD _read entry
+
     // read until start byte (0xFE)
     if (false == _wait_token(config, SPI_START_BLOCK)) {
         debug_if(SD_DBG, "Read timeout\n");
         return SD_BLOCK_DEVICE_ERROR_NO_RESPONSE;
     }
 
+    watchdog_hw->scratch[3] = 0x5D31; // SD _read got start token
+
     // read data
+    watchdog_hw->scratch[3] = 0x5D32; // SD _read before spi_read_blocking
     spi_read_blocking(config->spi_inst, 0xFF, buffer, length);
+    watchdog_hw->scratch[3] = 0x5D33; // SD _read after spi_read_blocking
 
     // Read the CRC16 checksum for the data block
     crc = (_spi_write(config, SPI_FILL_CHAR) << 8);
@@ -972,7 +984,9 @@ static int read(blockdevice_t *device, const void *_buffer, bd_size_t addr, bd_s
     __asm volatile("mov %0, sp" : "=r"(sp_val));
     _sd_device_tripwire(device, 0xE101, lr_val, sp_val);
     blockdevice_sd_config_t *config = device->config;
+    watchdog_hw->scratch[3] = 0x5D01; // SD read entry
     mutex_enter_blocking(&config->_mutex);
+    watchdog_hw->scratch[3] = 0x5D02; // SD read after mutex
 
     if (!is_valid_read(device, addr, size)) {
         mutex_exit(&config->_mutex);
@@ -994,12 +1008,14 @@ static int read(blockdevice_t *device, const void *_buffer, bd_size_t addr, bd_s
         addr = addr / config->block_size;
     }
 
-    // Write command ro receive data
+    // Write command to receive data
+    watchdog_hw->scratch[3] = 0x5D10; // SD read before _cmd
     if (block_count > 1) {
         status = _cmd(config, CMD18_READ_MULTIPLE_BLOCK, addr, 0, NULL);
     } else {
         status = _cmd(config, CMD17_READ_SINGLE_BLOCK, addr, 0, NULL);
     }
+    watchdog_hw->scratch[3] = 0x5D11; // SD read after _cmd
     if (BD_ERROR_OK != status) {
         mutex_exit(&config->_mutex);
         return status;
@@ -1007,6 +1023,7 @@ static int read(blockdevice_t *device, const void *_buffer, bd_size_t addr, bd_s
 
     // receive the data : one block at a time
     while (block_count) {
+        watchdog_hw->scratch[3] = 0x5D20; // SD read before _read block
         if (0 != _read(config, buffer, config->block_size)) {
             status = SD_BLOCK_DEVICE_ERROR_NO_RESPONSE;
             break;
@@ -1022,6 +1039,7 @@ static int read(blockdevice_t *device, const void *_buffer, bd_size_t addr, bd_s
     }
 
     mutex_exit(&config->_mutex);
+    watchdog_hw->scratch[3] = 0x5DFF; // SD read exit
     return status;
 }
 

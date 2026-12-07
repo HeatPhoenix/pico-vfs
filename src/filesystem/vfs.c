@@ -11,24 +11,16 @@
 #include <pico/mutex.h>
 #include "filesystem/vfs.h"
 
-// Feature flag: use static mount directory strings instead of heap-allocated strdup
-#if !defined(PICO_VFS_MOUNT_STRINGS_STATIC)
-#define PICO_VFS_MOUNT_STRINGS_STATIC  1
-#endif
-
 #if !defined(PICO_VFS_MOUNTPOINT_DIR_MAX)
 #define PICO_VFS_MOUNTPOINT_DIR_MAX    PATH_MAX
 #endif
 
 typedef struct {
     const char *dir;
-    char dir_buf[PATH_MAX + 1];
+    char dir_buf[PICO_VFS_MOUNTPOINT_DIR_MAX + 1];
     size_t dir_len;
     void *filesystem;
     void *device;
-#if PICO_VFS_MOUNT_STRINGS_STATIC
-    char dir_buf[PICO_VFS_MOUNTPOINT_DIR_MAX + 1];  // Static storage for mount directory string
-#endif
 } mountpoint_t;
 
 typedef struct {
@@ -201,8 +193,8 @@ int fs_mount(const char *dir, filesystem_t *fs, blockdevice_t *device) {
             // Store mountpoint path inline to avoid heap allocation.
             mountpoints[i].dir_buf[0] = '\0';
             if (dir) {
-                strncpy(mountpoints[i].dir_buf, dir, PATH_MAX);
-                mountpoints[i].dir_buf[PATH_MAX] = '\0';
+                strncpy(mountpoints[i].dir_buf, dir, PICO_VFS_MOUNTPOINT_DIR_MAX);
+                mountpoints[i].dir_buf[PICO_VFS_MOUNTPOINT_DIR_MAX] = '\0';
             }
             mountpoints[i].dir = mountpoints[i].dir_buf;
 
